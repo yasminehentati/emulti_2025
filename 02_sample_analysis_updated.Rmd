@@ -1,0 +1,657 @@
+---
+title: "02_updated_sample_analysis"
+output: html_document
+date: "2025-07-15"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+pacman::p_load(janitor, readr,dplyr,tidyr,ggplot2,here,gt,stringr)
+```
+
+read in data 
+```{r}
+ngsdata <- read_csv(here("ngs_results_pilot.csv")) %>% clean_names() 
+
+```
+
+let's create a more conservative sequence read cutoff than what we had before (15)
+```{r}
+ngsdata <- ngsdata %>%
+  mutate(across(3:9, ~ ifelse(is.na(.) | . < 1000, 0, .)))
+
+```
+
+now create a summary table 
+```{r}
+
+
+# Create summary table
+summary_table <- ngsdata %>%
+  group_by(sample_type) %>%
+  summarise(across(3:9, list(
+    count = ~ sum(. > 0, na.rm = TRUE),  # Count of infected samples (>0)
+    percent = ~ mean(. > 0, na.rm = TRUE) * 100  # % of infected samples
+  ), .names = "{.col}_{.fn}")) %>%
+  ungroup()
+
+colnames(summary_table)
+# Format table using gt
+summary_table %>%
+  gt() %>%
+  tab_header(
+    title = "Infection Prevalence by Sample Type",
+    subtitle = "Number and percentage of infected samples per pathogen"
+  ) %>%
+  fmt_number(
+    columns = ends_with("_percent"),  # Format percentage columns
+    decimals = 1
+  ) %>%
+  cols_label(
+    sample_type = "Sample Type",
+    `echinococcus_multilocularis_count` = "E. multilocularis (Count)",
+    `echinococcus_multilocularis_percent` = "E. multilocularis (% Infected)",
+    `echinococcus_granulosus_count` = "E. granulosus (Count)",
+    `echinococcus_granulosus_percent` = "E. granulosus (% Infected)",
+    `uncinaria_stenocephala_count` = "U. stenocephala (Count)",
+    `uncinaria_stenocephala_percent` = "U. stenocephala (% Infected)",
+    `taenia_pisiformis_count` = "T. pisiformis (Count)",
+    `taenia_pisiformis_percent` = "T. pisiformis (% Infected)",
+    `ancylostoma_caninum_count` = "A. caninum (Count)",
+    `ancylostoma_caninum_percent` = "A. caninum (% Infected)",
+    `toxocara_canis_count` = "T. canis (Count)",
+    `toxocara_canis_percent` = "T. canis (% Infected)",
+    `baylisascaris_procyonis_count` = "B. procyonis (Count)",
+    `baylisascaris_procyonis_percent` = "B. procyonis (% Infected)"
+  ) %>%
+  tab_options(
+    table.font.size = px(14),
+    heading.title.font.size = px(18),
+    heading.subtitle.font.size = px(16),
+    column_labels.font.weight = "bold"
+  ) %>%
+  cols_align(
+    align = "center",
+    columns = everything()
+  )
+
+```
+
+Read in and format scat data 
+```{r}
+coy_scats <- read_csv(here("all_scats_3-20-25.csv")) 
+
+# clean data
+coy_scats2 <- coy_scats %>% 
+  drop_na(Latitude) %>% drop_na(Longitude) # remove NAs in points  
+
+
+summary <- coy_scats2 %>%                         
+  group_by(Site) %>% 
+  summarise(n = n()) 
+
+# check class of lat long columns
+sapply(coy_scats2$Latitude, class)
+
+# change to numeric 
+coy_scats2$Latitude <- as.numeric(as.character(coy_scats2$Latitude))
+coy_scats2$Longitude <- as.numeric(as.character(coy_scats2$Longitude))
+
+# drop NAs agai because introduced by coercion for some reason
+coy_scats2 <- coy_scats2%>% 
+  drop_na(Latitude) %>% drop_na(Longitude) %>% clean_names()
+
+# turn into sf 
+#coy_scats2 <- st_as_sf(coy_scats2, coords = c("Longitude", "Latitude"), crs = 
+    #                     4326)
+
+# keep only one piont for each site  
+#scats_sites <- coy_scats2 %>% distinct(Site, .keep_all = TRUE) 
+
+```
+
+let's add morphological data -- sample_type will be M for morphological
+```{r}
+morphdata <- read_csv(here("morpho_dat-5-23-25.csv")) %>% clean_names() %>% 
+  mutate(sample_type = "M") %>% # M for morphological
+  mutate(ucp_id = toupper(sample_id)) %>%  # match scat data column 
+  select(-sample_id) %>% 
+  mutate(echinococcus_rough = na_if(echinococcus_rough, ""))  # change blank counts to NA
+
+```
+
+Let's add the necropsy metadata 
+```{r}
+# read in necropsy data, coys only 
+
+necdata <- read_csv(here("necropsy_data-08-10-25.csv")) %>% 
+  dplyr::filter(Species == "Coyote") %>% 
+  clean_names()
+
+colnames(necdata)
+necdata$longitude <- as.numeric(necdata$longitude)
+carc_pts <- necdata[,c("prep_number", "species", "latitude", "longitude", "city_approximate_location", "neighborhood")] 
+carc_pts$city_approximate_location
+
+# turn into spatial data
+#carc_pts <- st_as_sf(loc_data, coords = c("Longitude", "Latitude"), crs = 
+ #                      4326) %>% clean_names()
+#mapview(carc_pts)
+
+
+```
+
+
+Join spatial data from above two data sets based on samples 
+```{r}
+
+# bind rows
+
+morphdata$echinococcus_rough <- as.numeric(morphdata$echinococcus_rough)
+points <- bind_rows(ngsdata, morphdata) %>% 
+  mutate(individual_id = coalesce(individual_id, ucp_id),
+         sample_id = coalesce(sample_id, prep_number),
+         echinococcus_multilocularis = pmax(echinococcus_multilocularis, echinococcus_rough, na.rm = TRUE)) %>% # combine ID columns 
+  drop_na(echinococcus_multilocularis) %>% # drop rows where all IDs are NA 
+  select(1:13, echinococcus_rough, sample_type) 
+
+points <- dplyr::left_join(points, as.data.frame(carc_pts), by = c("sample_id" = "prep_number")) %>% # join with carcass metadata
+  drop_na(sample_id) # remove extra ID column 
+
+# join with scat metadata 
+points <- dplyr::left_join(points, coy_scats2, by = c("sample_id" = "scat_id_1")) %>% 
+  mutate(latitude = coalesce(latitude.x, latitude.y), 
+         longitude = coalesce(longitude.x, longitude.y),
+         city = coalesce(location, city_approximate_location)) %>%
+  select(-latitude.x, -latitude.y, -longitude.x, -longitude.y, -location, -city_approximate_location)  %>%
+  drop_na(latitude) %>% drop_na(longitude) %>%
+  select(c(1:14, 16, 19,24,34:37)) 
+
+
+# fill in some missing metadata
+points <- points %>%
+  mutate(city = ifelse(sample_id == "YH071", "Burlington", city)) %>% 
+  mutate(city = ifelse(city == "Oak Harbor", "Whidbey", city)) 
+  
+
+```
+
+
+
+summary comparing morpho vs mol methods 
+```{r}
+
+# convert infection status to Y/N
+df <- points %>%
+  mutate(infection_status_em = ifelse(echinococcus_multilocularis > 0, "Y", "N")) 
+
+# resolve duplicates: keep "Y" if at least one entry is "Y"
+df_unique <- df %>%
+  group_by(sample_id, sample_type, city) %>%
+  summarise(infection_status_em = ifelse(any(infection_status_em == "Y"), "Y", "N"), .groups = "drop")
+
+
+# pivot to wide format
+infection_summary <- df_unique %>%
+  pivot_wider(names_from = sample_type, values_from = infection_status_em) %>%
+  mutate(across(where(is.character), ~replace_na(.x, "NA"))) %>%  # fill missing values with "NA"
+  rowwise() %>%
+  mutate(total_methods_positive = sum(c_across(where(is.character)) %in% "Y")) %>%  # Count "Y" occurrences
+  ungroup()
+
+# print infection summary 
+print(infection_summary)
+
+```
+
+
+number of unique individuals (total sample size across all methods)
+```{r}
+
+# Calculate total unique individuals
+total_unique_individuals <- points %>%
+  summarise(total = n_distinct(individual_id.x, na.rm = TRUE))
+
+print(total_unique_individuals)
+```
+
+remove unnecessary columns 
+```{r}
+# remove unnecessary columns
+points <- points %>% 
+  select(-c(4:9, # other worm species
+             scat_id_22)) %>% 
+  filter(!is.na(individual_id.x))
+
+```
+
+
+graph results
+```{r}
+
+df2 <- df %>%
+  filter(sample_type %in% c("M", "F", "I")) %>%
+  mutate(
+    status = ifelse(!is.na(echinococcus_multilocularis) &
+                    echinococcus_multilocularis > 0,
+                    "positive", "negative"),
+    x_pos = ifelse(status == "positive", 1, 0),  
+    # Optionally jitter a bit to separate overlapping points:
+    x_pos = jitter(x_pos, amount = 0.1),
+    individual_id.x = factor(individual_id.x, levels = sort(unique(individual_id.x)))
+  )
+
+
+
+ggplot(df2, aes(x = x_pos, y = individual_id.x,
+                shape = sample_type, color = sample_type)) +
+  geom_point(size = 3) +
+  scale_shape_manual(values = c(M = 15, F = 17, I = 19)) +
+  scale_color_manual(values = c(M = "blue", F = "green4", I = "purple")) +
+  scale_x_continuous(
+    breaks = c(0,1),
+    labels = c("Negative", "Positive"),
+    limits = c(-0.2, 1.2)
+  ) +
+  labs(x = "Infection status", y = "Individual ID",
+       shape = "Sample type", color = "Sample type") +
+  theme_bw() +
+  theme(axis.text.x = element_text(size = 10),
+        axis.text.y = element_text(size = 8))
+
+```
+
+more effective to visualize as a table --
+
+summary by sample type 
+```{r}
+
+# Summarize total sample sizes by sample_type
+summary_sample_type <- points %>%
+  group_by(sample_type) %>%
+  summarise(
+    total_samples = n(),  # Total number of samples per type
+    infected_count = sum(echinococcus_multilocularis >= 1, na.rm = TRUE),  # Number of infected samples
+    uninfected_count = sum(echinococcus_multilocularis == 0, na.rm = TRUE),  # Number of uninfected samples
+    total_sample_size = infected_count + uninfected_count, # Ensuring correct total excluding NA
+    infected_percent = ifelse(total_sample_size > 0, (infected_count / total_sample_size) * 100, NA)  # % Infected
+  ) %>%
+  ungroup()
+
+# Format table with gt for a publishable look
+summary_sample_type %>%
+  gt() %>%
+  tab_header(
+    title = "Echinococcus multilocularis Prevalence by Sample Type",
+    subtitle = "Number and percentage of infected samples"
+  ) %>%
+  fmt_number(
+    columns = infected_percent,  # Format percentage column
+    decimals = 1
+  ) %>%
+  cols_label(
+    sample_type = "Sample Type",
+    total_samples = "Total Samples",
+    infected_count = "Infected Samples",
+    uninfected_count = "Uninfected Samples",
+    total_sample_size = "Total Sample Size",
+    infected_percent = "% Infected"
+  ) %>%
+  tab_options(
+    table.font.size = px(14),
+    heading.title.font.size = px(18),
+    heading.subtitle.font.size = px(16),
+    column_labels.font.weight = "bold"
+  ) %>%
+  cols_align(
+    align = "center",
+    columns = everything()
+  )
+
+```
+
+summary of individuals by sample type 
+```{r}
+
+# Count unique individuals and calculate infection percentages
+individuals_by_sample_type <- points %>%
+  group_by(sample_type) %>%
+  summarise(
+    unique_individuals = n_distinct(individual_id.x, na.rm = TRUE),  # Count unique individuals
+    infected_individuals = n_distinct(individual_id.x[echinococcus_multilocularis > 0], na.rm = TRUE)  # Count infected
+  ) %>%
+  mutate(percent_infected = (infected_individuals / unique_individuals) * 100) %>%
+  ungroup()
+
+# Calculate combined unique individuals and infection rates for A/B/C, F/I, and F/I/M
+combined_counts <- tibble(
+  sample_type = c("A/B/C", "F/I", "F/I/M"),
+  unique_individuals = c(
+    n_distinct(points$individual_id.x[points$sample_type %in% c("A", "B", "C")], na.rm = TRUE),
+    n_distinct(points$individual_id.x[points$sample_type %in% c("F", "I")], na.rm = TRUE),
+    n_distinct(points$individual_id.x[points$sample_type %in% c("F", "I", "M")], na.rm = TRUE)
+  ),
+  infected_individuals = c(
+    n_distinct(points$individual_id.x[points$sample_type %in% c("A", "B", "C") & points$echinococcus_multilocularis > 0], na.rm = TRUE),
+    n_distinct(points$individual_id.x[points$sample_type %in% c("F", "I") & points$echinococcus_multilocularis > 0], na.rm = TRUE),
+    n_distinct(points$individual_id.x[points$sample_type %in% c("F", "I", "M") & points$echinococcus_multilocularis > 0], na.rm = TRUE)
+  )
+) %>%
+  mutate(percent_infected = (infected_individuals / unique_individuals) * 100)
+
+# Add a summary row for the total number of unique individuals and total infection rate
+total_unique_individuals <- tibble(
+  sample_type = "Total",
+  unique_individuals = n_distinct(points$individual_id.x, na.rm = TRUE),
+  infected_individuals = n_distinct(points$individual_id.x[points$echinococcus_multilocularis > 0], na.rm = TRUE)
+) %>%
+  mutate(percent_infected = (infected_individuals / unique_individuals) * 100)
+
+# Combine main table with combined counts and total row
+final_table <- bind_rows(individuals_by_sample_type, combined_counts, total_unique_individuals)
+
+# Format the table using gt
+final_table %>%
+  gt() %>%
+  tab_header(
+    title = "Unique Individuals and Infection Rates Across Sample Types",
+    subtitle = "Total number of unique individuals per sample type and percentage infected"
+  ) %>%
+  fmt_number(
+    columns = percent_infected,  
+    decimals = 1  # Format percentage column
+  ) %>%
+  cols_label(
+    sample_type = "Sample Type",
+    unique_individuals = "Unique Individuals",
+    infected_individuals = "Infected Individuals",
+    percent_infected = "% Infected"
+  ) %>%
+  tab_options(
+    table.font.size = px(14),
+    heading.title.font.size = px(18),
+    heading.subtitle.font.size = px(16),
+    column_labels.font.weight = "bold"
+  ) %>%
+  cols_align(
+    align = "center",
+    columns = everything()
+  ) %>%
+  tab_style(
+    style = list(
+      cell_text(weight = "bold")
+    ),
+    locations = cells_body(rows = nrow(final_table))  # Bold the summary row
+  )
+```
+
+
+
+infected across sample types 
+```{r}
+
+# Summarize infection counts by sample_type
+infection_summary <- points %>%
+  group_by(sample_type) %>%
+  summarise(
+    infected_count = sum(echinococcus_multilocularis > 0, na.rm = TRUE),
+    uninfected_count = sum(echinococcus_multilocularis == 0, na.rm = TRUE),
+    total_samples = n(),
+    infected_percent = (infected_count / total_samples) * 100
+  ) %>%
+  ungroup()
+
+# Add a total summary row
+total_row <- infection_summary %>%
+  summarise(
+    sample_type = "Total",
+    infected_count = sum(infected_count),
+    uninfected_count = sum(uninfected_count),
+    total_samples = sum(total_samples),
+    infected_percent = (infected_count / total_samples) * 100
+  )
+
+# Combine with main table
+final_summary <- bind_rows(infection_summary, total_row)
+
+# Format table using gt
+final_summary %>%
+  gt() %>%
+  tab_header(
+    title = "Echinococcus multilocularis Infection by Sample Type",
+    subtitle = "Number and percentage of infected individuals per sample type"
+  ) %>%
+  fmt_number(
+    columns = infected_percent,  # Format percentage column
+    decimals = 1
+  ) %>%
+  cols_label(
+    sample_type = "Sample Type",
+    infected_count = "Infected Individuals",
+    uninfected_count = "Uninfected Individuals",
+    total_samples = "Total Samples",
+    infected_percent = "% Infected"
+  ) %>%
+  tab_options(
+    table.font.size = px(14),
+    heading.title.font.size = px(18),
+    heading.subtitle.font.size = px(16),
+    column_labels.font.weight = "bold"
+  ) %>%
+  cols_align(
+    align = "center",
+    columns = everything()
+  ) %>%
+  tab_style(
+    style = list(
+      cell_text(weight = "bold")
+    ),
+    locations = cells_body(rows = nrow(final_summary))  # Bold the summary row
+  )
+```
+
+
+
+which samples were positie with I or M but negative with F?
+```{r}
+library(dplyr)
+library(dplyr)
+
+df_flags <- df %>%
+  filter(sample_type %in% c("M", "I", "F")) %>%
+  mutate(
+    status = ifelse(
+      !is.na(echinococcus_multilocularis) &
+        echinococcus_multilocularis > 0,
+      "positive", "negative"
+    )
+  )
+
+result <- df_flags %>%
+  group_by(individual_id.x) %>%
+  summarise(
+    any_M_or_I_pos = any(sample_type %in% c("M", "I") & status == "positive"),
+    has_F_pos      = any(sample_type == "F" & status == "positive"),
+    has_F_neg      = any(sample_type == "F" & status == "negative"),
+    .groups = "drop"
+  ) %>%
+  filter(any_M_or_I_pos, has_F_neg, !has_F_pos)
+
+# Extract count and IDs
+count <- nrow(result)
+ids   <- pull(result, individual_id.x)
+
+count  # how many individuals
+ids    # which individuals
+
+
+# Filter to samples of interest
+df_sub <- df %>% 
+  filter(sample_type %in% c("I", "M", "F"))
+
+# Summarize presence of sample types per individual
+df_summary <- df_sub %>%
+  group_by(individual_id.x) %>%
+  summarise(
+    has_I_or_M = any(sample_type %in% c("I", "M")),
+    has_F      = any(sample_type == "F"),
+    .groups    = "drop"
+  ) %>%
+  filter(has_I_or_M, has_F)
+
+
+# Results
+total_individuals <- nrow(df_summary)
+individual_ids    <- df_summary$individual_id.x
+
+total_individuals  # This is our sample size for the sub‑analysis
+individual_ids     # IDs included in the sub‑analysis
+
+
+
+
+# so 9/27 were missed with fecal but caught with intestinal or morpho 
+
+
+# let's calculate infection rates for each method for this group 
+
+sub_ids <- df %>%
+  filter(sample_type %in% c("I", "M", "F")) %>%
+  group_by(individual_id.x) %>%
+  summarise(
+    has_I_or_M = any(sample_type %in% c("I", "M")),
+    has_F      = any(sample_type == "F"),
+    .groups    = "drop"
+  ) %>%
+  filter(has_I_or_M, has_F) %>%
+  pull(individual_id.x)
+
+infection_rates <- df %>%
+  # Keep only the individuals in the subanalysis
+  filter(individual_id.x %in% sub_ids,
+         sample_type %in% c("I", "M", "F")) %>%
+  # Flag positive/negative by echinococcus_multilocularis > 0
+  mutate(status = ifelse(
+    !is.na(echinococcus_multilocularis) &
+      echinococcus_multilocularis > 0,
+    "positive", 
+    "negative"
+  )) %>%
+  # Summarize per method
+  group_by(sample_type) %>%
+  summarise(
+    total_samples    = n(),
+    positive_samples = sum(status == "positive"),
+    percent_positive = positive_samples / total_samples * 100,
+    .groups = "drop"
+  )
+
+
+
+
+
+```
+
+
+differences between i/f and m -- which were morpho bu no molecular 
+```{r}
+# Summarize infection status combinations for individuals with both I and M samples
+im_summary <- df %>%
+  filter(sample_type %in% c("I", "M")) %>%
+  mutate(status = ifelse(!is.na(echinococcus_multilocularis) & echinococcus_multilocularis > 0, "positive", "negative")) %>%
+  group_by(individual_id.x, sample_type) %>%
+  summarise(sample_status = ifelse(any(status == "positive"), "positive", "negative"), .groups = "drop") %>%
+  pivot_wider(names_from = sample_type, values_from = sample_status) %>%
+  filter(!is.na(I) & !is.na(M)) %>%
+  summarise(
+    positive_only_I  = sum(I == "positive" & M == "negative"),
+    positive_only_M  = sum(I == "negative" & M == "positive"),
+    positive_both    = sum(I == "positive" & M == "positive"),
+    negative_both    = sum(I == "negative" & M == "negative")
+  )
+
+# Summarize infection status combinations for individuals with both F and M samples
+fm_summary <- df %>%
+  filter(sample_type %in% c("F", "M")) %>%
+  mutate(status = ifelse(!is.na(echinococcus_multilocularis) & echinococcus_multilocularis > 0, "positive", "negative")) %>%
+  group_by(individual_id.x, sample_type) %>%
+  summarise(sample_status = ifelse(any(status == "positive"), "positive", "negative"), .groups = "drop") %>%
+  pivot_wider(names_from = sample_type, values_from = sample_status) %>%
+  filter(!is.na(F) & !is.na(M)) %>%
+  summarise(
+    positive_only_F  = sum(F == "positive" & M == "negative"),
+    positive_only_M  = sum(F == "negative" & M == "positive"),
+    positive_both    = sum(F == "positive" & M == "positive"),
+    negative_both    = sum(F == "negative" & M == "negative")
+  )
+
+im_summary
+fm_summary
+
+# individual version
+# List of individuals by infection category for I/M
+im_individuals <- df %>%
+  filter(sample_type %in% c("I", "M")) %>%
+  mutate(status = ifelse(!is.na(echinococcus_multilocularis) & echinococcus_multilocularis > 0, "positive", "negative")) %>%
+  group_by(individual_id.x, sample_type) %>%
+  summarise(sample_status = ifelse(any(status == "positive"), "positive", "negative"), .groups = "drop") %>%
+  pivot_wider(names_from = sample_type, values_from = sample_status) %>%
+  filter(!is.na(I) & !is.na(M)) %>%
+  mutate(category = case_when(
+    I == "positive" & M == "negative" ~ "positive_only_I",
+    I == "negative" & M == "positive" ~ "positive_only_M",
+    I == "positive" & M == "positive" ~ "positive_both",
+    I == "negative" & M == "negative" ~ "negative_both",
+    TRUE ~ NA_character_
+  )) %>%
+  filter(!is.na(category)) %>%
+  select(individual_id.x, category)
+
+# Split into lists by category
+im_lists <- split(im_individuals$individual_id.x, im_individuals$category)
+
+
+# List of individuals by infection category for F/M
+fm_individuals <- df %>%
+  filter(sample_type %in% c("F", "M")) %>%
+  mutate(status = ifelse(!is.na(echinococcus_multilocularis) & echinococcus_multilocularis > 0, "positive", "negative")) %>%
+  group_by(individual_id.x, sample_type) %>%
+  summarise(sample_status = ifelse(any(status == "positive"), "positive", "negative"), .groups = "drop") %>%
+  pivot_wider(names_from = sample_type, values_from = sample_status) %>%
+  filter(!is.na(F) & !is.na(M)) %>%
+  mutate(category = case_when(
+    F == "positive" & M == "negative" ~ "positive_only_F",
+    F == "negative" & M == "positive" ~ "positive_only_M",
+    F == "positive" & M == "positive" ~ "positive_both",
+    F == "negative" & M == "negative" ~ "negative_both",
+    TRUE ~ NA_character_
+  )) %>%
+  filter(!is.na(category)) %>%
+  select(individual_id.x, category)
+
+# Split into lists by category
+fm_lists <- split(fm_individuals$individual_id.x, fm_individuals$category)
+
+
+# Outputs
+im_lists
+fm_lists
+
+```
+
+
+summary of individuals by location
+```{r}
+
+# Count unique individuals and calculate infection percentages
+individuals_by_loc <- points %>%
+  group_by(city) %>%
+  summarise(
+    unique_individuals = n_distinct(individual_id.x, na.rm = TRUE),  # Count unique individuals
+    infected_individuals = n_distinct(individual_id.x[echinococcus_multilocularis > 0], na.rm = TRUE)  # Count infected
+  ) %>%
+  mutate(percent_infected = (infected_individuals / unique_individuals) * 100) %>%
+  ungroup()
+
+View(individuals_by_loc)
+```
